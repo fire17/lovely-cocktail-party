@@ -1,12 +1,20 @@
 """Process/OS adapter. Admission, inference budgets and abort decisions live in Love."""
-import os,sys,time,signal,subprocess,ctypes,fcntl,json,contextlib
+import os,sys,time,signal,subprocess,ctypes,fcntl,json,contextlib,errno,math
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parent
-LOCKS=Path.home()/'Library/Caches/VoiceLab'
+LOCKS=(Path.home()/'Library/Caches/VoiceLab') if sys.platform=='darwin' else (Path(os.environ.get('XDG_CACHE_HOME',Path.home()/'.cache'))/'VoiceLab')
 ENV={name:'1' for name in ('OMP_NUM_THREADS','OMP_THREAD_LIMIT','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS',
     'BLIS_NUM_THREADS','VECLIB_MAXIMUM_THREADS','NUMEXPR_NUM_THREADS','RAYON_NUM_THREADS','BLOOD_JOBS','BLOOD_THREADS','BLOOD_JOBSERVER_SLOTS')}
 os.environ.update(ENV)
+def voice_library():
+    override=os.environ.get('VOICE_LIB')
+    if override:return Path(override)
+    names=('libvoice.dylib',) if sys.platform=='darwin' else ('voice.dll','libvoice.dll') if os.name=='nt' else ('libvoice.so','libvoice.dylib')
+    for name in names:
+        p=ROOT/name
+        if p.exists():return p
+    return ROOT/names[0]
 def native_live():
     return os.environ.get('VL_NATIVE')=='1' and not os.environ.get('VL_GUARD_PID')
 def trim():
@@ -42,8 +50,20 @@ def enter():
     if path.parent!=ROOT:return
     os.execv(sys.executable,[sys.executable,'-B',str(ROOT/'resource_guard.py'),'--',sys.executable,'-B',str(path),*sys.argv[1:]])
 
-def policy():
-    lib=ctypes.CDLL(str(ROOT/'libvoice.dylib'))
+def _bootstrap_watch(cpu_pct,mib,elapsed,timeout,cancelled):
+    # Explicit bounded bootstrap fallback matching core/resources.blood::watch
+    # when supervising a fresh-checkout --build before libvoice exists.
+    if cancelled!=0:return 1
+    if timeout<1 or elapsed>=timeout:return 2
+    if not math.isfinite(cpu_pct) or cpu_pct>335.0 or cpu_pct<0.0:return 3
+    if mib>2048 or mib<0:return 4
+    return 0
+
+def policy(bootstrap=False):
+    path=voice_library()
+    if bootstrap and not path.exists():
+        return _bootstrap_watch
+    lib=ctypes.CDLL(str(path))
     watch=lib.voice_watch
     watch.argtypes=[ctypes.c_float]+[ctypes.c_int32]*4
     watch.restype=ctypes.c_int32
@@ -108,7 +128,7 @@ def build_slice(proc,owned):
     targets=[]
     for p in list(owned):
         with contextlib.suppress(psutil.Error):
-            if p.is_running() and p.name().startswith(('lovec','blood','clang','ld','lld')):
+            if p.is_running() and p.name().startswith(('lovec','blood','clang','gcc','cc1','as','ld','lld')):
                 targets.append(p)
     if not targets:
         time.sleep(.06)
@@ -128,9 +148,9 @@ def build_slice(proc,owned):
             for p in paused:
                 with contextlib.suppress(psutil.Error):p.resume()
 
-def supervise(command,seconds,report,build=False):
+def supervise(command,seconds,report,build=False,bootstrap=False):
     import psutil
-    watch=policy()
+    watch=policy(bootstrap=bootstrap and build)
     lock=lease('tests')
     if not lock or occupied('live'):
         print('Lovely Cocktail Party is busy. No job was queued.',file=sys.stderr)
@@ -211,14 +231,55 @@ def supervise(command,seconds,report,build=False):
                 with contextlib.suppress(subprocess.TimeoutExpired):proc.wait(timeout=.25)
                 if any(p.is_running() for p in owned):time.sleep(.12)
         proc.wait()
-        if len(owned)>1:psutil.wait_procs(list(owned),timeout=.4)
-        survivors=[p.pid for p in owned if p.is_running() and p.status()!=psutil.STATUS_ZOMBIE]
-        if survivors:rc=72
+        unconfirmed=set()
+        if len(owned)>1:
+            deadline=time.monotonic()+.4
+            pending=[p for p in owned if p.pid!=proc.pid]
+            while pending:
+                remaining=deadline-time.monotonic()
+                if remaining<=0:break
+                still=[]
+                for p in pending:
+                    try:
+                        p.wait(timeout=min(remaining,.05))
+                    except psutil.TimeoutExpired:
+                        still.append(p)
+                    except psutil.NoSuchProcess:
+                        pass
+                    except OSError as exc:
+                        if exc.errno!=errno.EINVAL:
+                            unconfirmed.add(p.pid)
+                        else:
+                            # WSL2/Linux pidfd_open can raise EINVAL on non-child
+                            # PIDs; poll liveness under the same monotonic deadline.
+                            try:
+                                if p.is_running() and p.status()!=psutil.STATUS_ZOMBIE:
+                                    still.append(p)
+                            except psutil.NoSuchProcess:
+                                pass
+                            except (psutil.Error,OSError):
+                                unconfirmed.add(p.pid)
+                    except psutil.Error:
+                        unconfirmed.add(p.pid)
+                pending=still
+                if pending and time.monotonic()<deadline:
+                    time.sleep(min(.02,max(0.,deadline-time.monotonic())))
+        survivors=[]
+        for p in owned:
+            try:
+                if p.is_running() and p.status()!=psutil.STATUS_ZOMBIE:
+                    survivors.append(p.pid)
+            except psutil.NoSuchProcess:
+                unconfirmed.discard(p.pid)
+            except (psutil.Error,OSError):
+                unconfirmed.add(p.pid)
+        unconfirmed_list=sorted(unconfirmed-set(survivors))
+        if survivors or unconfirmed_list:rc=72
         if samples:
             stats=dict(return_code=rc,reason=['exit','cancel','timeout','cpu','memory','live'][why],
                 cpu_avg=round(sum(r[1] for r in samples)/len(samples),1),cpu_peak=max(r[1]for r in samples),
                 rss_peak_mib=max(r[2]for r in samples),threads_peak=max(r[3]for r in samples),
-                elapsed_s=samples[-1][0],app_processes=len(apps),left=survivors)
+                elapsed_s=samples[-1][0],app_processes=len(apps),left=survivors,unconfirmed=unconfirmed_list)
             if report:report.write_text(json.dumps(dict(**stats,sample_columns=['sec','cpu','rss_mib','threads','processes'],samples=samples)))
             print('Lovely Cocktail Party guard',stats,file=sys.stderr)
         lock.close()
@@ -230,8 +291,10 @@ if __name__=='__main__':
     p.add_argument('--seconds',type=float,default=180)
     p.add_argument('--report',type=Path)
     p.add_argument('--build',action='store_true')
+    p.add_argument('--bootstrap',action='store_true')
     p.add_argument('args',nargs=argparse.REMAINDER)
     a=p.parse_args()
     cmd=a.args[1:] if a.args[:1]==['--'] else a.args
+    if a.bootstrap and not a.build:p.error('--bootstrap requires --build')
     if not cmd or not 0<a.seconds<=3600:p.error('supply a command and timeout between 0 and 3600 seconds')
-    raise SystemExit(supervise(cmd,a.seconds,a.report,a.build))
+    raise SystemExit(supervise(cmd,a.seconds,a.report,a.build,a.bootstrap))

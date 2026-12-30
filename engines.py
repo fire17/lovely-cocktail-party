@@ -10,7 +10,7 @@ import soundfile as sf
 import onnxruntime as ort
 import sherpa_onnx as sh
 import ctypes
-_workers=ctypes.CDLL(str(ROOT/"libvoice.dylib")).voice_workers
+_workers=ctypes.CDLL(str(resource_guard.voice_library())).voice_workers
 _workers.argtypes=[ctypes.c_int32]
 _workers.restype=ctypes.c_int32
 

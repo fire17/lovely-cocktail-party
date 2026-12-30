@@ -7,5 +7,9 @@ Package {
       c_flags: ["-O3"]
       frameworks: ["Accelerate"]
     }
+    linux: Link {
+      lib_dirs: ["."]
+      libs: ["vl_portable", "m"]
+    }
   }
 }
